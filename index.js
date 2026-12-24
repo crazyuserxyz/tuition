@@ -3,6 +3,9 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getDatabase } = require('firebase-admin/database');
 const { getMessaging } = require('firebase-admin/messaging');
 
+const NOTIFICATION_IMAGE_URL =
+  'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/notif.jpg';
+
 const databaseURL = process.env.FIREBASE_DATABASE_URL;
 if (!databaseURL) {
   throw new Error('Missing FIREBASE_DATABASE_URL environment variable.');
@@ -36,7 +39,6 @@ const queueRef = db.ref('fcm_queue');
 function isLikelyFcmToken(value) {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  // Basic sanity check; avoids treating boolean/status strings as tokens
   return trimmed.length >= 20 && !trimmed.includes(' ');
 }
 
@@ -55,7 +57,6 @@ function collectTokensFromValue(val, outSet) {
       if (typeof v === 'string' && isLikelyFcmToken(v)) {
         outSet.add(v.trim());
       } else if (v === true && isLikelyFcmToken(k)) {
-        // Supports map shape: { "<fcm_token>": true }
         outSet.add(k.trim());
       } else if (v && typeof v === 'object') {
         collectTokensFromValue(v, outSet);
@@ -77,7 +78,7 @@ function encodeRtdbKey(str) {
 
 async function resolveTokensFromDb(item) {
   const tokens = new Set();
-  const tokenSources = new Map(); // token -> array of db paths
+  const tokenSources = new Map();
 
   const recordSource = (token, path) => {
     tokens.add(token);
@@ -118,19 +119,14 @@ async function resolveTokensFromDb(item) {
   }
 
   const candidatePaths = [];
-  for (const id of studentIds) {
-    candidatePaths.push(`fcm_tokens/students/${id}`);
-  }
-  for (const id of teacherIds) {
-    candidatePaths.push(`fcm_tokens/teachers/${id}`);
-  }
+  for (const id of studentIds) candidatePaths.push(`fcm_tokens/students/${id}`);
+  for (const id of teacherIds) candidatePaths.push(`fcm_tokens/teachers/${id}`);
   for (const id of genericIds) {
     candidatePaths.push(`fcm_tokens/students/${id}`);
     candidatePaths.push(`fcm_tokens/teachers/${id}`);
     candidatePaths.push(`fcm_tokens/${id}`);
   }
 
-  // Optional broadcast flags (if your app explicitly sets them)
   if (item.broadcastTo === 'all_students' || item.audience === 'students') {
     candidatePaths.push('fcm_tokens/students');
   }
@@ -146,40 +142,18 @@ async function resolveTokensFromDb(item) {
 
     const found = new Set();
     collectTokensFromValue(snap.val(), found);
-    for (const t of found) {
-      recordSource(t, path);
-    }
+    for (const t of found) recordSource(t, path);
   }
 
-  return {
-    tokens: Array.from(tokens),
-    tokenSources,
-  };
+  return { tokens: Array.from(tokens), tokenSources };
 }
 
 async function claimItem(ref) {
   const result = await ref.transaction((current) => {
-    if (!current || current.status !== 'pending') {
-      return current;
-    }
-    return {
-      ...current,
-      status: 'processing',
-      processingStartedAt: Date.now(),
-    };
+    if (!current || current.status !== 'pending') return current;
+    return { ...current, status: 'processing' };
   });
   return result.committed && result.snapshot.val()?.status === 'processing';
-}
-
-function normalizeDataPayload(rawData) {
-  if (!rawData || typeof rawData !== 'object') return {};
-  const normalized = {};
-  for (const [k, v] of Object.entries(rawData)) {
-    if (v !== undefined && v !== null) {
-      normalized[String(k)] = typeof v === 'string' ? v : JSON.stringify(v);
-    }
-  }
-  return normalized;
 }
 
 async function processQueueItem(snapshot) {
@@ -191,37 +165,28 @@ async function processQueueItem(snapshot) {
 
   const directTokens = extractDirectTokens(item);
   const { tokens: dbTokens, tokenSources } = await resolveTokensFromDb(item);
-
   const tokens = Array.from(new Set([...directTokens, ...dbTokens]));
 
   if (tokens.length === 0) {
-    await snapshot.ref.update({
-      status: 'failed',
-      error: 'No valid FCM token(s) found on queue item or /fcm_tokens',
-      failedAt: Date.now(),
-    });
+    await snapshot.ref.update({ status: 'failed' });
     return;
   }
 
   const notifObj = item.notification && typeof item.notification === 'object' ? item.notification : {};
-  const title = String(item.title || notifObj.title || 'Notification');
+  const title = String(item.title || notifObj.title || 'Tuition Fee Reminder');
   const body = String(item.body || notifObj.body || '');
 
-  const data = {
-    ...normalizeDataPayload(item.data),
-    queueId: String(snapshot.key),
-    ...(item.studentId != null ? { studentId: String(item.studentId) } : {}),
-    ...(item.teacherId != null ? { teacherId: String(item.teacherId) } : {}),
-  };
-
   const message = {
-    notification: { title, body },
-    data,
+    notification: {
+      title,
+      body,
+      image: NOTIFICATION_IMAGE_URL,
+    },
     android: {
       priority: 'high',
       notification: {
         sound: 'default',
-        channelId: item.channelId ? String(item.channelId) : 'default',
+        imageUrl: NOTIFICATION_IMAGE_URL,
       },
     },
   };
@@ -233,12 +198,9 @@ async function processQueueItem(snapshot) {
     });
 
     const invalidTokens = [];
-    const errors = [];
-
     response.responses.forEach((res, idx) => {
       if (!res.success) {
         const code = res.error?.code || 'unknown';
-        errors.push({ tokenIndex: idx, code, message: res.error?.message || '' });
         if (
           code === 'messaging/registration-token-not-registered' ||
           code === 'messaging/invalid-registration-token'
@@ -248,13 +210,11 @@ async function processQueueItem(snapshot) {
       }
     });
 
-    // Clean up dead tokens from resolved /fcm_tokens paths or explicit studentTokensPath
     if (invalidTokens.length > 0) {
       const updates = {};
       for (const badToken of invalidTokens) {
         const paths = tokenSources.get(badToken) || [];
         for (const basePath of paths) {
-          // If basePath points directly to a user's token string, remove it; if map, remove matching child
           const snap = await db.ref(basePath).once('value');
           const val = snap.val();
           if (typeof val === 'string' && val.trim() === badToken) {
@@ -277,26 +237,12 @@ async function processQueueItem(snapshot) {
     }
 
     const finalStatus = response.successCount > 0 ? 'sent' : 'failed';
+    await snapshot.ref.update({ status: finalStatus });
 
-    await snapshot.ref.update({
-      status: finalStatus,
-      resolvedTokenCount: tokens.length,
-      successCount: response.successCount,
-      failureCount: response.failureCount,
-      errors: errors.length ? errors : null,
-      processedAt: Date.now(),
-    });
-
-    console.log(
-      `[${snapshot.key}] ${finalStatus} (tokens=${tokens.length}, ok=${response.successCount}, fail=${response.failureCount})`
-    );
+    console.log(`[${snapshot.key}] ${finalStatus} (ok=${response.successCount}, fail=${response.failureCount})`);
   } catch (err) {
     console.error(`[${snapshot.key}] Dispatch error:`, err);
-    await snapshot.ref.update({
-      status: 'failed',
-      error: err?.message || String(err),
-      failedAt: Date.now(),
-    });
+    await snapshot.ref.update({ status: 'failed' });
   }
 }
 
@@ -316,7 +262,7 @@ if (port) {
   http
     .createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', queue: 'fcm_queue' }));
+      res.end(JSON.stringify({ status: 'ok' }));
     })
     .listen(port, () => {
       console.log(`Health server listening on port ${port}`);
