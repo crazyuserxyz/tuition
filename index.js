@@ -39,7 +39,7 @@ const queueRef = db.ref('fcm_queue');
 function isLikelyFcmToken(value) {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  return trimmed.length >= 20 && !trimmed.includes(' ');
+  return trimmed.length >= 20 && !/\s/.test(trimmed);
 }
 
 function collectTokensFromValue(val, outSet) {
@@ -76,6 +76,27 @@ function encodeRtdbKey(str) {
   return String(str).replace(/[.#$[\]/]/g, '_');
 }
 
+function normalizeTargetType(item) {
+  return String(
+    item.targetType ??
+      item.broadcastTargetType ??
+      item.broadcastTo ??
+      item.audience ??
+      item.target ??
+      '',
+  )
+    .trim()
+    .toLowerCase()
+    .replace(/[ _-]+/g, '');
+}
+
+function addIds(target, value) {
+  if (!Array.isArray(value)) return;
+  for (const id of value) {
+    if (id != null && String(id).trim()) target.add(String(id).trim());
+  }
+}
+
 async function resolveTokensFromDb(item) {
   const tokens = new Set();
   const tokenSources = new Map();
@@ -87,62 +108,116 @@ async function resolveTokensFromDb(item) {
     tokenSources.set(token, existing);
   };
 
-  const studentIds = [];
-  const teacherIds = [];
-  const genericIds = [];
+  const collectAtPath = async (path) => {
+    const snap = await db.ref(path).once('value');
+    if (!snap.exists()) return;
+    const found = new Set();
+    collectTokensFromValue(snap.val(), found);
+    for (const token of found) recordSource(token, path);
+  };
 
-  if (item.studentId != null && String(item.studentId).trim()) {
-    studentIds.push(String(item.studentId).trim());
-  }
-  if (Array.isArray(item.studentIds)) {
-    for (const id of item.studentIds) {
-      if (id != null && String(id).trim()) studentIds.push(String(id).trim());
-    }
-  }
+  const type = normalizeTargetType(item);
+  const teacherIds = new Set();
+  const studentIds = new Set();
+  const genericIds = new Set();
+  const studentTargets = Array.isArray(item.studentTargets) ? item.studentTargets : [];
 
+  addIds(teacherIds, item.teacherIds);
+  addIds(teacherIds, item.teacherUids);
+  addIds(studentIds, item.studentIds);
   if (item.teacherId != null && String(item.teacherId).trim()) {
-    teacherIds.push(String(item.teacherId).trim());
+    teacherIds.add(String(item.teacherId).trim());
   }
-  if (Array.isArray(item.teacherIds)) {
-    for (const id of item.teacherIds) {
-      if (id != null && String(id).trim()) teacherIds.push(String(id).trim());
-    }
+  if (item.studentId != null && String(item.studentId).trim()) {
+    studentIds.add(String(item.studentId).trim());
   }
 
   const role = String(item.targetRole || item.recipientType || item.role || '').toLowerCase();
   const rawUserId = item.userId ?? item.recipientId ?? item.targetId;
   if (rawUserId != null && String(rawUserId).trim()) {
     const id = String(rawUserId).trim();
-    if (role === 'teacher' || role === 'teachers') teacherIds.push(id);
-    else if (role === 'student' || role === 'students') studentIds.push(id);
-    else genericIds.push(id);
+    if (role === 'teacher' || role === 'teachers') teacherIds.add(id);
+    else if (role === 'student' || role === 'students') studentIds.add(id);
+    else genericIds.add(id);
   }
 
-  const candidatePaths = [];
-  for (const id of studentIds) candidatePaths.push(`fcm_tokens/students/${id}`);
-  for (const id of teacherIds) candidatePaths.push(`fcm_tokens/teachers/${id}`);
+  const isAll = type === 'all' || type === 'allteachers' || type === 'alltcr' || type === 'teachers';
+  const isUnpaid = type === 'unpaid';
+  const isChoose = type === 'choose' || type === 'specific' || type === 'selected';
+  const isNotify = type === 'notify' || type === 'allusers' || type === 'allteachersandstudents';
+
+  // Current Admin Dashboard tasks include teacherUids for ALL, UNPAID,
+  // SPECIFIC, and NOTIFY. Resolve those IDs individually so each stored
+  // token's source can also be cleaned up if FCM reports it as invalid.
+  for (const id of teacherIds) {
+    await Promise.all([
+      collectAtPath(`fcm_tokens/teachers/${id}`),
+      collectAtPath(`users/${id}/profile/fcmToken`),
+    ]);
+  }
+
+  // Notify tasks carry studentTargets as { teacherUid, studentId } pairs.
+  // Check both the global student token node and the teacher-owned student
+  // record used by the app.
+  for (const target of studentTargets) {
+    if (!target || typeof target !== 'object') continue;
+    const teacherUid = String(target.teacherUid ?? '').trim();
+    const studentId = String(target.studentId ?? target.id ?? '').trim();
+    if (!studentId) continue;
+    const paths = [
+      `fcm_tokens/students/${studentId}`,
+      `users/${studentId}/profile/fcmToken`,
+    ];
+    if (teacherUid) {
+      paths.push(`users/${teacherUid}/students/${studentId}/fcmToken`);
+    }
+    await Promise.all(paths.map(collectAtPath));
+  }
+
+  for (const id of studentIds) {
+    await Promise.all([
+      collectAtPath(`fcm_tokens/students/${id}`),
+      collectAtPath(`users/${id}/profile/fcmToken`),
+    ]);
+  }
+
   for (const id of genericIds) {
-    candidatePaths.push(`fcm_tokens/students/${id}`);
-    candidatePaths.push(`fcm_tokens/teachers/${id}`);
-    candidatePaths.push(`fcm_tokens/${id}`);
+    await Promise.all([
+      collectAtPath(`fcm_tokens/students/${id}`),
+      collectAtPath(`fcm_tokens/teachers/${id}`),
+      collectAtPath(`fcm_tokens/${id}`),
+      collectAtPath(`users/${id}/profile/fcmToken`),
+    ]);
   }
 
-  if (item.broadcastTo === 'all_students' || item.audience === 'students') {
-    candidatePaths.push('fcm_tokens/students');
+  // For legacy ALL/NOTIFY queue items without explicit ID arrays, use the
+  // aggregate token nodes. UNPAID and CHOOSE never fall back to all users.
+  if ((isAll || isNotify) && teacherIds.size === 0) {
+    await collectAtPath('fcm_tokens/teachers');
   }
-  if (item.broadcastTo === 'all_teachers' || item.audience === 'teachers') {
-    candidatePaths.push('fcm_tokens/teachers');
+  if (isNotify && studentTargets.length === 0 && studentIds.size === 0) {
+    await collectAtPath('fcm_tokens/students');
   }
 
-  const uniquePaths = Array.from(new Set(candidatePaths));
+  // Backward compatibility with older audience fields.
+  if (
+    (item.broadcastTo === 'all_teachers' || item.audience === 'teachers') &&
+    teacherIds.size === 0
+  ) {
+    await collectAtPath('fcm_tokens/teachers');
+  }
+  if (
+    (item.broadcastTo === 'all_students' || item.audience === 'students') &&
+    studentTargets.length === 0 &&
+    studentIds.size === 0
+  ) {
+    await collectAtPath('fcm_tokens/students');
+  }
 
-  for (const path of uniquePaths) {
-    const snap = await db.ref(path).once('value');
-    if (!snap.exists()) continue;
-
-    const found = new Set();
-    collectTokensFromValue(snap.val(), found);
-    for (const t of found) recordSource(t, path);
+  // Keep these explicit checks so target intent is clear and prevents a
+  // malformed UNPAID/CHOOSE item from accidentally expanding to all users.
+  if ((isUnpaid || isChoose) && teacherIds.size === 0 && studentIds.size === 0 && studentTargets.length === 0) {
+    console.warn(`Queue item has targetType "${type}" but contains no recipient IDs.`);
   }
 
   return { tokens: Array.from(tokens), tokenSources };
@@ -163,52 +238,66 @@ async function processQueueItem(snapshot) {
   const claimed = await claimItem(snapshot.ref);
   if (!claimed) return;
 
-  const directTokens = extractDirectTokens(item);
-  const { tokens: dbTokens, tokenSources } = await resolveTokensFromDb(item);
-  const tokens = Array.from(new Set([...directTokens, ...dbTokens]));
-
-  if (tokens.length === 0) {
-    await snapshot.ref.update({ status: 'failed' });
-    return;
-  }
-
-  const notifObj = item.notification && typeof item.notification === 'object' ? item.notification : {};
-  const title = String(item.title || notifObj.title || 'Tuition Fee Reminder');
-  const body = String(item.body || notifObj.body || '');
-
-  const message = {
-    notification: {
-      title,
-      body,
-      image: NOTIFICATION_IMAGE_URL,
-    },
-    android: {
-      priority: 'high',
-      notification: {
-        sound: 'default',
-        imageUrl: NOTIFICATION_IMAGE_URL,
-      },
-    },
-  };
-
   try {
-    const response = await messaging.sendEachForMulticast({
-      tokens,
-      ...message,
-    });
+    const directTokens = extractDirectTokens(item);
+    const { tokens: dbTokens, tokenSources } = await resolveTokensFromDb(item);
+    const tokens = Array.from(new Set([...directTokens, ...dbTokens]));
+
+    if (tokens.length === 0) {
+      await snapshot.ref.update({ status: 'failed' });
+      console.warn(`[${snapshot.key}] failed: no FCM tokens resolved`);
+      return;
+    }
+
+    const notifObj = item.notification && typeof item.notification === 'object' ? item.notification : {};
+    const title = String(item.title || notifObj.title || 'Tuition Fee Reminder');
+    const body = String(item.body || notifObj.body || '');
+
+    const message = {
+      notification: {
+        title,
+        body,
+        image: NOTIFICATION_IMAGE_URL,
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          sound: 'default',
+          imageUrl: NOTIFICATION_IMAGE_URL,
+        },
+      },
+    };
+
+    // FCM multicast requests accept at most 500 registration tokens.
+    // Send larger broadcast audiences in batches while keeping one queue task.
+    const sendResults = [];
+    let successCount = 0;
+    let failureCount = 0;
+    for (let offset = 0; offset < tokens.length; offset += 500) {
+      const batchTokens = tokens.slice(offset, offset + 500);
+      const batchResponse = await messaging.sendEachForMulticast({
+        tokens: batchTokens,
+        ...message,
+      });
+      successCount += batchResponse.successCount;
+      failureCount += batchResponse.failureCount;
+      batchResponse.responses.forEach((res, index) => {
+        sendResults.push({ res, token: batchTokens[index] });
+      });
+    }
 
     const invalidTokens = [];
-    response.responses.forEach((res, idx) => {
+    for (const { res, token } of sendResults) {
       if (!res.success) {
         const code = res.error?.code || 'unknown';
         if (
           code === 'messaging/registration-token-not-registered' ||
           code === 'messaging/invalid-registration-token'
         ) {
-          invalidTokens.push(tokens[idx]);
+          invalidTokens.push(token);
         }
       }
-    });
+    }
 
     if (invalidTokens.length > 0) {
       const updates = {};
@@ -236,10 +325,10 @@ async function processQueueItem(snapshot) {
       }
     }
 
-    const finalStatus = response.successCount > 0 ? 'sent' : 'failed';
+    const finalStatus = successCount > 0 ? 'sent' : 'failed';
     await snapshot.ref.update({ status: finalStatus });
 
-    console.log(`[${snapshot.key}] ${finalStatus} (ok=${response.successCount}, fail=${response.failureCount})`);
+    console.log(`[${snapshot.key}] ${finalStatus} (ok=${successCount}, fail=${failureCount})`);
   } catch (err) {
     console.error(`[${snapshot.key}] Dispatch error:`, err);
     await snapshot.ref.update({ status: 'failed' });
@@ -252,6 +341,9 @@ queueRef
   .on('child_added', (snapshot) => {
     processQueueItem(snapshot).catch((err) => {
       console.error('Unhandled queue processing error:', err);
+      snapshot.ref.update({ status: 'failed' }).catch((updateErr) => {
+        console.error(`[${snapshot.key}] Failed to update queue status:`, updateErr);
+      });
     });
   });
 
