@@ -417,7 +417,176 @@ queueRef
     });
   });
 
+const PLAN_REMINDER_TIME_ZONE = 'Asia/Kolkata';
+const PLAN_REMINDER_LIMIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const PLAN_REMINDER_MAX_PER_WINDOW = 2;
+function currentPlanReminderSlot(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: PLAN_REMINDER_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  if (values.minute !== '00' || !['10', '18'].includes(values.hour)) return null;
+  return `${values.year}${values.month}${values.day}_${values.hour}00`;
+}
+
+function isFreeOrExpiredProfile(profile) {
+  const status = String(profile?.planStatus || '').trim().toLowerCase();
+  const name = String(profile?.planName || '').trim().toLowerCase();
+  if (status === 'expired' || name.includes('expired')) return 'expired';
+  if (status === 'free' || name.includes('free') || status === '' || status === 'trial') return 'free';
+  return null;
+}
+
+async function reservePlanReminder(uid, timestamp, slotKey) {
+  const ref = db.ref(`users/${uid}/free_plan_reminder_schedule`);
+  const result = await ref.transaction((current) => {
+    const storedEvents = current?.events && typeof current.events === 'object'
+      ? current.events
+      : {};
+    const recentEvents = Object.fromEntries(
+      Object.entries(storedEvents).filter(([, sentAt]) =>
+        Number(sentAt) > timestamp - PLAN_REMINDER_LIMIT_WINDOW_MS,
+      ),
+    );
+    if (recentEvents[slotKey] || Object.keys(recentEvents).length >= PLAN_REMINDER_MAX_PER_WINDOW) {
+      return;
+    }
+    recentEvents[slotKey] = timestamp;
+    return { events: recentEvents, lastSentAt: timestamp };
+  });
+  return result.committed;
+}
+
+async function releasePlanReminder(uid, slotKey) {
+  const ref = db.ref(`users/${uid}/free_plan_reminder_schedule`);
+  await ref.transaction((current) => {
+    if (!current?.events || !Object.prototype.hasOwnProperty.call(current.events, slotKey)) return current;
+    const events = { ...current.events };
+    delete events[slotKey];
+    return { events, lastSentAt: Object.values(events).reduce((latest, value) => Math.max(latest, Number(value) || 0), 0) };
+  });
+}
+
+async function queuePlanReminderForUser(uid, profile, slotKey, timestamp) {
+  const reminderType = isFreeOrExpiredProfile(profile);
+  if (!reminderType) return false;
+
+  const reserved = await reservePlanReminder(uid, timestamp, slotKey);
+  if (!reserved) return false;
+
+  const title = reminderType === 'expired' ? 'Subscription Plan Expired' : 'Free Plan Reminder';
+  const body = reminderType === 'expired'
+    ? 'Your subscription plan has expired. Renew your plan to continue using all features.'
+    : 'You are currently using the Free Plan. Upgrade to unlock more features.';
+  const eventKey = `plan_reminder_${slotKey}_${encodeRtdbKey(uid)}`;
+  const notification = {
+    title,
+    body,
+    timestamp,
+    status: 'unread',
+    source: 'scheduled_plan_reminder',
+  };
+  const updates = {
+    [`users/${uid}/notifications/${eventKey}`]: notification,
+    [`fcm_queue/${eventKey}`]: {
+      title,
+      body,
+      timestamp,
+      status: 'pending',
+      source: 'scheduled_plan_reminder',
+      targetRole: 'teacher',
+      userId: uid,
+      notification: {
+        title,
+        body,
+        sound: 'default',
+        priority: 'high',
+      },
+    },
+  };
+
+  try {
+    await db.ref().update(updates);
+    return true;
+  } catch (error) {
+    await releasePlanReminder(uid, slotKey).catch((releaseError) => {
+      console.error(`[${uid}] Failed to release plan reminder reservation:`, releaseError);
+    });
+    throw error;
+  }
+}
+
+async function claimPlanReminderRun(slotKey) {
+  const ref = db.ref(`system_jobs/free_plan_reminders/${slotKey}`);
+  const now = Date.now();
+  const result = await ref.transaction((current) => {
+    if (current?.status === 'complete') return;
+    if (current?.status === 'processing' && now - Number(current.startedAt || 0) < 15 * 60 * 1000) {
+      return;
+    }
+    return { status: 'processing', startedAt: now };
+  });
+  return result.committed;
+}
+
+async function runFreePlanReminderSchedule(slotKey) {
+  if (!(await claimPlanReminderRun(slotKey))) return;
+  const timestamp = Date.now();
+  try {
+    const usersSnapshot = await db.ref('users').once('value');
+    const userNodes = usersSnapshot.val() || {};
+    const users = Object.entries(userNodes).filter(([uid, node]) =>
+      uid && node && typeof node === 'object' && node.profile && typeof node.profile === 'object',
+    );
+
+    const results = [];
+    for (let offset = 0; offset < users.length; offset += 25) {
+      const batch = users.slice(offset, offset + 25);
+      results.push(
+        ...await Promise.allSettled(
+          batch.map(([uid, node]) => queuePlanReminderForUser(uid, node.profile, slotKey, timestamp)),
+        ),
+      );
+    }
+    const failedCount = results.filter((result) => result.status === 'rejected').length;
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.error(`[FreePlanReminder:${slotKey}] User reminder failed:`, result.reason);
+      }
+    }
+    await db.ref(`system_jobs/free_plan_reminders/${slotKey}`).update({
+      status: failedCount === 0 ? 'complete' : 'failed',
+      completedAt: Date.now(),
+      eligibleCount: results.filter((result) => result.status === 'fulfilled' && result.value).length,
+      failedCount,
+    });
+    console.log(`[FreePlanReminder:${slotKey}] done (failed=${failedCount})`);
+  } catch (error) {
+    console.error(`[FreePlanReminder:${slotKey}] run failed:`, error);
+    await db.ref(`system_jobs/free_plan_reminders/${slotKey}`).update({
+      status: 'failed',
+      completedAt: Date.now(),
+      error: String(error?.message || error),
+    });
+  }
+}
+
+setInterval(() => {
+  const slotKey = currentPlanReminderSlot();
+  if (!slotKey) return;
+  runFreePlanReminderSchedule(slotKey).catch((error) => {
+    console.error(`[FreePlanReminder:${slotKey}] unhandled scheduler error:`, error);
+  });
+}, 15_000);
+
 console.log('FCM queue worker listening on /fcm_queue (status == pending)...');
+console.log('Free/Expired plan reminders scheduled daily at 10:00 and 18:00 Asia/Kolkata.');
 
 const port = process.env.PORT;
 if (port) {
