@@ -4,7 +4,7 @@ const { getDatabase } = require('firebase-admin/database');
 const { getMessaging } = require('firebase-admin/messaging');
 
 const NOTIFICATION_IMAGE_URL =
-  'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/notif.jpg';
+  'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/n.webp';
 
 const databaseURL = process.env.FIREBASE_DATABASE_URL;
 if (!databaseURL) {
