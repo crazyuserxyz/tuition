@@ -223,6 +223,64 @@ async function resolveTokensFromDb(item) {
   return { tokens: Array.from(tokens), tokenSources };
 }
 
+async function writeAdminBroadcastNotifications(item) {
+  if (item.source !== 'admin_broadcast') return;
+
+  const notifData = {
+    title: String(item.title || item.notification?.title || 'Tuition Notification'),
+    body: String(item.body || item.notification?.body || ''),
+    timestamp: Number(item.timestamp || Date.now()),
+    source: 'admin_broadcast',
+  };
+  const replacePrevious = normalizeTargetType(item) === 'notify';
+
+  const writeNotification = async (path) => {
+    const ref = db.ref(path);
+    if (!replacePrevious) {
+      await ref.push().set(notifData);
+      return;
+    }
+
+    const snapshot = await ref.once('value');
+    const updates = {};
+    snapshot.forEach((child) => {
+      if (child.child('source').val() === 'admin_broadcast') {
+        updates[child.key] = null;
+      }
+    });
+    const key = ref.push().key;
+    if (key) {
+      updates[key] = notifData;
+      await ref.update(updates);
+    }
+  };
+
+  const writes = [];
+  for (const teacherUid of uniqueIds(item.teacherUids)) {
+    writes.push(writeNotification(`users/${teacherUid}/notifications`));
+  }
+
+  if (Array.isArray(item.studentTargets)) {
+    for (const target of item.studentTargets) {
+      if (!target || typeof target !== 'object') continue;
+      const teacherUid = String(target.teacherUid || '').trim();
+      const studentId = String(target.studentId || '').trim();
+      if (teacherUid && studentId) {
+        writes.push(
+          writeNotification(`users/${teacherUid}/students/${studentId}/notifications`),
+        );
+      }
+    }
+  }
+
+  await Promise.all(writes);
+}
+
+function uniqueIds(value) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((id) => String(id || '').trim()).filter(Boolean))];
+}
+
 async function claimItem(ref) {
   const result = await ref.transaction((current) => {
     if (!current || current.status !== 'pending') return current;
@@ -232,13 +290,25 @@ async function claimItem(ref) {
 }
 
 async function processQueueItem(snapshot) {
-  const item = snapshot.val();
+  let item = snapshot.val();
   if (!item || item.status !== 'pending') return;
+
+  const scheduledAt = Number(item.scheduledAt || 0);
+  const waitMs = scheduledAt - Date.now();
+  if (waitMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const latest = await snapshot.ref.once('value');
+    item = latest.val();
+    if (!item || item.status !== 'pending') return;
+  }
 
   const claimed = await claimItem(snapshot.ref);
   if (!claimed) return;
 
   try {
+    // Persist this batch's in-app entries only when its scheduled hour arrives.
+    await writeAdminBroadcastNotifications(item);
+
     const directTokens = extractDirectTokens(item);
     const { tokens: dbTokens, tokenSources } = await resolveTokensFromDb(item);
     const tokens = Array.from(new Set([...directTokens, ...dbTokens]));
