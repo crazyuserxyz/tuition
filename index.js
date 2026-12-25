@@ -5,8 +5,8 @@ const { getMessaging } = require('firebase-admin/messaging');
 const { getAuth } = require('firebase-admin/auth');
 
 const NOTIFICATION_IMAGE_URL =
-  'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/n.webp';
-
+ 'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/n.webp';
+ 
 const databaseURL = process.env.FIREBASE_DATABASE_URL;
 if (!databaseURL) {
   throw new Error('Missing FIREBASE_DATABASE_URL environment variable.');
@@ -299,12 +299,36 @@ async function processAuthAdminQueueItem(snapshot) {
   if (!claimed) return;
 
   const uid = String(item.uid || '').trim();
-  if (!uid || typeof item.disabled !== 'boolean') {
-    await snapshot.ref.update({ status: 'failed', error: 'Missing uid or disabled flag.' });
+  if (!uid) {
+    await snapshot.ref.update({ status: 'failed', error: 'Missing uid.' });
     return;
   }
 
   try {
+    if (item.action === 'sync_registration_date') {
+      const userRecord = await getAuth().getUser(uid);
+      const registeredAt = Date.parse(userRecord.metadata.creationTime);
+      if (!Number.isFinite(registeredAt)) {
+        throw new Error('Firebase Auth creation time is unavailable.');
+      }
+      const registrationRef = db.ref(`users/${uid}/profile/registeredAt`);
+      const registrationResult = await registrationRef.transaction((current) => {
+        if (Number(current) > 0) return;
+        return registeredAt;
+      });
+      await snapshot.ref.update({
+        status: 'complete',
+        processedAt: Date.now(),
+        registeredAt: Number(registrationResult.snapshot.val()) || registeredAt,
+      });
+      console.log(`[${snapshot.key}] Registration date synchronized for ${uid}`);
+      return;
+    }
+
+    if (typeof item.disabled !== 'boolean') {
+      await snapshot.ref.update({ status: 'failed', error: 'Missing disabled flag.' });
+      return;
+    }
     await getAuth().updateUser(uid, { disabled: item.disabled });
     await snapshot.ref.update({
       status: 'complete',
