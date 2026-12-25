@@ -2,6 +2,7 @@ const http = require('http');
 const { initializeApp, cert } = require('firebase-admin/app');
 const { getDatabase } = require('firebase-admin/database');
 const { getMessaging } = require('firebase-admin/messaging');
+const { getAuth } = require('firebase-admin/auth');
 
 const NOTIFICATION_IMAGE_URL =
   'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/n.webp';
@@ -35,6 +36,7 @@ if (serviceAccount) {
 const db = getDatabase();
 const messaging = getMessaging();
 const queueRef = db.ref('fcm_queue');
+const authAdminQueueRef = db.ref('auth_admin_queue');
 
 function isLikelyFcmToken(value) {
   if (typeof value !== 'string') return false;
@@ -289,6 +291,36 @@ async function claimItem(ref) {
   return result.committed && result.snapshot.val()?.status === 'processing';
 }
 
+async function processAuthAdminQueueItem(snapshot) {
+  const item = snapshot.val();
+  if (!item || item.status !== 'pending') return;
+
+  const claimed = await claimItem(snapshot.ref);
+  if (!claimed) return;
+
+  const uid = String(item.uid || '').trim();
+  if (!uid || typeof item.disabled !== 'boolean') {
+    await snapshot.ref.update({ status: 'failed', error: 'Missing uid or disabled flag.' });
+    return;
+  }
+
+  try {
+    await getAuth().updateUser(uid, { disabled: item.disabled });
+    await snapshot.ref.update({
+      status: 'complete',
+      processedAt: Date.now(),
+    });
+    console.log(`[${snapshot.key}] Firebase Auth ${item.disabled ? 'disabled' : 'enabled'} for ${uid}`);
+  } catch (error) {
+    console.error(`[${snapshot.key}] Firebase Auth status update failed:`, error);
+    await snapshot.ref.update({
+      status: 'failed',
+      processedAt: Date.now(),
+      error: String(error?.message || error),
+    });
+  }
+}
+
 async function processQueueItem(snapshot) {
   let item = snapshot.val();
   if (!item || item.status !== 'pending') return;
@@ -413,6 +445,18 @@ queueRef
       console.error('Unhandled queue processing error:', err);
       snapshot.ref.update({ status: 'failed' }).catch((updateErr) => {
         console.error(`[${snapshot.key}] Failed to update queue status:`, updateErr);
+      });
+    });
+  });
+
+authAdminQueueRef
+  .orderByChild('status')
+  .equalTo('pending')
+  .on('child_added', (snapshot) => {
+    processAuthAdminQueueItem(snapshot).catch((err) => {
+      console.error('Unhandled auth admin queue error:', err);
+      snapshot.ref.update({ status: 'failed', error: String(err?.message || err) }).catch((updateErr) => {
+        console.error(`[${snapshot.key}] Failed to update auth queue status:`, updateErr);
       });
     });
   });
