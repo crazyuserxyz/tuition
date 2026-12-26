@@ -638,6 +638,24 @@ db.ref('users').on('child_added', (userSnapshot) => {
     });
   }
 
+  const smsLogsRef = db.ref('users/' + teacherUid + '/sms_logs');
+  for (const eventName of ['child_added', 'child_changed', 'child_removed']) {
+    smsLogsRef.on(eventName, async (logSnapshot) => {
+      const log = logSnapshot.val();
+      const studentId = String(log?.studentId ?? '').trim();
+      if (!log || !/^[0-9]+$/.test(studentId)) return;
+      const studentLogRef = db.ref(
+        'users/' + teacherUid + '/students/' + studentId + '/sms_logs/' + logSnapshot.key,
+      );
+      try {
+        if (eventName === 'child_removed') await studentLogRef.remove();
+        else await studentLogRef.set(log);
+      } catch (error) {
+        console.error('[StudentSmsMirror:' + teacherUid + ':' + studentId + '] sync failed:', error);
+      }
+    });
+  }
+
   const attendanceRef = db.ref('users/' + teacherUid + '/attendance_ratings');
   for (const eventName of ['child_added', 'child_changed', 'child_removed']) {
     attendanceRef.on(eventName, async (ratingSnapshot) => {
