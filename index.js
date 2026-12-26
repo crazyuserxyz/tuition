@@ -606,6 +606,19 @@ function scheduleClassTopperRefresh(teacherUid, classId) {
   }, 300));
 }
 
+const attendanceTopperRefreshTimers = new Map();
+function scheduleAttendanceTopperRefresh(teacherUid, classId) {
+  const key = teacherUid + ':' + classId;
+  const existing = attendanceTopperRefreshTimers.get(key);
+  if (existing) clearTimeout(existing);
+  attendanceTopperRefreshTimers.set(key, setTimeout(() => {
+    attendanceTopperRefreshTimers.delete(key);
+    recomputeAttendanceTopperSummary(teacherUid, classId).catch((error) => {
+      console.error('[AttendanceTopper:' + key + '] summary refresh failed:', error);
+    });
+  }, 300));
+}
+
 db.ref('users').on('child_added', (userSnapshot) => {
   const teacherUid = String(userSnapshot.key || '').trim();
   if (!teacherUid) return;
@@ -626,11 +639,24 @@ db.ref('users').on('child_added', (userSnapshot) => {
   }
 
   const attendanceRef = db.ref('users/' + teacherUid + '/attendance_ratings');
-  for (const eventName of ['child_added', 'child_changed']) {
+  for (const eventName of ['child_added', 'child_changed', 'child_removed']) {
     attendanceRef.on(eventName, async (ratingSnapshot) => {
       const rating = ratingSnapshot.val();
-      const studentId = String(rating?.studentId ?? '').trim();
-      if (!rating || !/^\\d+$/.test(studentId)) return;
+      if (!rating) return;
+      const studentId = String(rating.studentId ?? '').trim();
+      const classId = Number(rating.classId);
+      if (Number.isFinite(classId) && classId > 0) {
+        scheduleAttendanceTopperRefresh(teacherUid, classId);
+      }
+      if (!/^[0-9]+$/.test(studentId)) return;
+      if (eventName === 'child_removed') {
+        try {
+          await db.ref('users/' + teacherUid + '/students/' + studentId + '/attendance_ratings/' + ratingSnapshot.key).remove();
+        } catch (error) {
+          console.error('[StudentAttendanceMirror:' + teacherUid + ':' + studentId + '] delete failed:', error);
+        }
+        return;
+      }
       try {
         await db.ref('users/' + teacherUid + '/students/' + studentId + '/attendance_ratings/' + ratingSnapshot.key)
           .set(rating);
@@ -1104,6 +1130,39 @@ async function apiStudentLogin(body, req) {
   return { customToken, teacherUid, studentId: Number(found.id) };
 }
 
+async function apiReserveStudentUsername(decoded) {
+  const uid = await requireTeacher(decoded);
+  if (!allowRateLimit('student-username:' + uid, 30, 60_000)) {
+    throw Object.assign(new Error('Too many username requests. Try again in one minute.'), { statusCode: 429 });
+  }
+
+  const usersSnapshot = await db.ref('users').once('value');
+  const existingUsernames = new Set();
+  usersSnapshot.forEach((userSnapshot) => {
+    userSnapshot.child('students').forEach((studentSnapshot) => {
+      const username = String(studentSnapshot.child('username').val() || '').trim().toUpperCase();
+      if (/^S\d{4}$/.test(username)) existingUsernames.add(username);
+      return false;
+    });
+    return false;
+  });
+
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const username = 'S' + String(Math.floor(1000 + Math.random() * 9000));
+    if (existingUsernames.has(username)) continue;
+
+    const reservationRef = db.ref('system_jobs/student_username_reservations/' + encodeRtdbKey(username));
+    const now = Date.now();
+    const reservation = await reservationRef.transaction((current) => {
+      const reservedAt = Number(current?.reservedAt || 0);
+      if (current && now - reservedAt < 15 * 60 * 1000) return;
+      return { teacherUid: uid, reservedAt: now };
+    });
+    if (reservation.committed) return { username };
+  }
+  throw Object.assign(new Error('Could not reserve a unique student username. Try again.'), { statusCode: 503 });
+}
+
 async function apiRegisterTuitionCode(decoded, body) {
   const uid = await requireTeacher(decoded);
   const code = String(body.code || '').trim().toUpperCase();
@@ -1217,6 +1276,72 @@ async function recomputeClassTopperSummary(teacherUid, classId) {
   }
   await summaryRef.set(topper);
   return topper;
+}
+
+async function recomputeAttendanceTopperSummary(teacherUid, classId) {
+  const [ratingsSnapshot, studentsSnapshot] = await Promise.all([
+    db.ref('users/' + teacherUid + '/attendance_ratings').once('value'),
+    db.ref('users/' + teacherUid + '/students').once('value'),
+  ]);
+  const ratings = [];
+  ratingsSnapshot.forEach((child) => {
+    const rating = child.val();
+    if (rating && Number(rating.classId) === Number(classId) && rating.present === true) {
+      ratings.push(rating);
+    }
+  });
+
+  const summaryRef = db.ref('users/' + teacherUid + '/public_attendance_toppers/' + classId);
+  if (ratings.length === 0) {
+    await summaryRef.remove();
+    return null;
+  }
+
+  const byStudent = new Map();
+  for (const rating of ratings) {
+    const studentId = String(rating.studentId || '');
+    if (!/^[0-9]+$/.test(studentId)) continue;
+    const subjectId = String(rating.subjectId || '');
+    if (!byStudent.has(studentId)) byStudent.set(studentId, new Map());
+    const bySubject = byStudent.get(studentId);
+    if (!bySubject.has(subjectId)) bySubject.set(subjectId, []);
+    bySubject.get(subjectId).push(Number(rating.rating) || 0);
+  }
+
+  let topperId = '';
+  let topperAverage = -1;
+  let topperSubjects = {};
+  for (const [studentId, bySubject] of byStudent.entries()) {
+    const subjectAverages = {};
+    for (const [subjectId, values] of bySubject.entries()) {
+      if (values.length > 0) {
+        subjectAverages[subjectId] = Math.trunc(values.reduce((sum, value) => sum + value, 0) / values.length);
+      }
+    }
+    const averages = Object.values(subjectAverages);
+    const overallAverage = averages.length
+      ? averages.reduce((sum, value) => sum + value, 0) / averages.length
+      : 0;
+    if (averages.length && overallAverage > topperAverage) {
+      topperId = studentId;
+      topperAverage = overallAverage;
+      topperSubjects = subjectAverages;
+    }
+  }
+
+  const student = topperId ? studentsSnapshot.child(topperId).val() : null;
+  if (!student) {
+    await summaryRef.remove();
+    return null;
+  }
+  const summary = {
+    studentId: Number(topperId),
+    studentName: String(student.studentName || ''),
+    overallAvg: Math.trunc(topperAverage),
+    subjectAverages: topperSubjects,
+  };
+  await summaryRef.set(summary);
+  return summary;
 }
 
 async function apiSaveStudentTestResult(decoded, body) {
@@ -1427,6 +1552,8 @@ async function routeApi(req, res) {
     let result;
     if (req.url === '/api/student/login') {
       result = await apiStudentLogin(body, req);
+    } else if (req.url === '/api/teacher/student-username-reserve') {
+      result = await apiReserveStudentUsername(await requireFirebaseUser(req));
     } else if (req.url === '/api/teacher/tuition-code') {
       result = await apiRegisterTuitionCode(await requireFirebaseUser(req), body);
     } else if (req.url === '/api/teacher/payments') {
