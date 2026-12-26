@@ -5,7 +5,7 @@ const { getMessaging } = require('firebase-admin/messaging');
 const { getAuth } = require('firebase-admin/auth');
 
 const NOTIFICATION_IMAGE_URL =
- 'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/a.webp';
+'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/a.webp';
 
 const databaseURL = process.env.FIREBASE_DATABASE_URL;
 if (!databaseURL) {
@@ -24,6 +24,9 @@ function getServiceAccount() {
 }
 
 const serviceAccount = getServiceAccount();
+const googlePlayServiceAccount = process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
+  ? JSON.parse(process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON)
+  : serviceAccount;
 if (serviceAccount) {
   initializeApp({
     credential: cert(serviceAccount),
@@ -171,16 +174,20 @@ async function resolveTokensFromDb(item) {
       `users/${studentId}/profile/fcmToken`,
     ];
     if (teacherUid) {
+      paths.push(`fcm_tokens/students/${teacherUid}/${studentId}`);
       paths.push(`users/${teacherUid}/students/${studentId}/fcmToken`);
     }
     await Promise.all(paths.map(collectAtPath));
   }
 
   for (const id of studentIds) {
-    await Promise.all([
-      collectAtPath(`fcm_tokens/students/${id}`),
-      collectAtPath(`users/${id}/profile/fcmToken`),
-    ]);
+    const teacherUid = String(item.teacherId || item.teacherUid || '').trim();
+    const paths = [
+      `fcm_tokens/students/${id}`,
+      `users/${id}/profile/fcmToken`,
+    ];
+    if (teacherUid) paths.push(`fcm_tokens/students/${teacherUid}/${id}`);
+    await Promise.all(paths.map(collectAtPath));
   }
 
   for (const id of genericIds) {
@@ -461,6 +468,166 @@ async function processQueueItem(snapshot) {
   }
 }
 
+async function enqueueAdminBroadcast(snapshot) {
+  const item = snapshot.val();
+  const category = String(snapshot.key || '').trim();
+  const requestId = String(item?.requestId || item?.timestamp || '').trim();
+  if (!item || !category || !requestId) return;
+
+  const jobKey = encodeRtdbKey(category + '_' + requestId);
+  const jobRef = db.ref('system_jobs/admin_broadcasts/' + jobKey);
+  const now = Date.now();
+  const claim = await jobRef.transaction((current) => {
+    if (current?.requestId === requestId && current.status === 'complete') return;
+    if (
+      current?.requestId === requestId &&
+      current.status === 'processing' &&
+      now - Number(current.startedAt || 0) < 15 * 60 * 1000
+    ) return;
+    return { requestId, status: 'processing', startedAt: now };
+  });
+  if (!claim.committed) return;
+
+  try {
+    const recipients = [];
+    for (const teacherUid of uniqueIds(item.teacherUids)) {
+      recipients.push({ kind: 'teacher', teacherUid });
+    }
+    if (Array.isArray(item.studentTargets)) {
+      for (const target of item.studentTargets) {
+        if (!target || typeof target !== 'object') continue;
+        const teacherUid = String(target.teacherUid || '').trim();
+        const studentId = String(target.studentId || '').trim();
+        if (teacherUid && studentId) recipients.push({ kind: 'student', teacherUid, studentId });
+      }
+    }
+
+    const batches = [];
+    for (let offset = 0; offset < recipients.length; offset += 10) {
+      batches.push(recipients.slice(offset, offset + 10));
+    }
+    const title = String(item.title || '');
+    const body = String(item.body || '');
+    const timestamp = Number(item.timestamp || now);
+    const writes = batches.map((batch, batchIndex) => {
+      const taskKey = jobKey + '_batch_' + batchIndex;
+      const task = {
+        title,
+        body,
+        timestamp,
+        scheduledAt: timestamp + batchIndex * 60 * 60 * 1000,
+        batchIndex,
+        batchCount: batches.length,
+        source: 'admin_broadcast',
+        status: 'pending',
+        targetType: category,
+        teacherUids: batch.filter((r) => r.kind === 'teacher').map((r) => r.teacherUid),
+        studentTargets: batch
+          .filter((r) => r.kind === 'student')
+          .map((r) => ({ teacherUid: r.teacherUid, studentId: r.studentId })),
+        priority: 'high',
+        notification: { title, body, sound: 'default', priority: 'high' },
+      };
+      return queueRef.child(taskKey).set(task);
+    });
+
+    await Promise.all(writes);
+    await jobRef.update({
+      status: 'complete',
+      processedAt: Date.now(),
+      recipientCount: recipients.length,
+      batchCount: batches.length,
+    });
+    console.log('[AdminBroadcast:' + category + ':' + requestId + '] queued ' + batches.length + ' batch(es)');
+  } catch (error) {
+    await jobRef.update({
+      status: 'failed',
+      processedAt: Date.now(),
+      error: String(error?.message || error),
+    });
+    console.error('[AdminBroadcast:' + category + ':' + requestId + '] enqueue failed:', error);
+  }
+}
+
+const adminBroadcastRef = db.ref('admin_broadcasts');
+for (const eventName of ['child_added', 'child_changed']) {
+  adminBroadcastRef.on(eventName, (snapshot) => {
+    enqueueAdminBroadcast(snapshot).catch((error) => {
+      console.error('Unhandled admin broadcast enqueue error:', error);
+    });
+  });
+}
+
+function attachInAppFcmDispatch(notificationRef, teacherUid, studentId = null) {
+  notificationRef.on('child_added', (snapshot) => {
+    const item = snapshot.val();
+    if (!item || item.sendFcm !== true) return;
+
+    const notificationKey = String(snapshot.key || '');
+    const taskKey = 'inapp_' + encodeRtdbKey(
+      teacherUid + '_' + (studentId == null ? 'teacher' : String(studentId)) + '_' + notificationKey,
+    );
+    const title = String(item.title || '');
+    const body = String(item.body || '');
+    const task = {
+      title,
+      body,
+      timestamp: Number(item.timestamp || Date.now()),
+      status: 'pending',
+      source: String(item.source || 'in_app_notification'),
+      notification: { title, body, sound: 'default', priority: 'high' },
+    };
+    if (studentId == null) {
+      task.targetRole = 'teacher';
+      task.userId = teacherUid;
+    } else {
+      task.targetRole = 'student';
+      task.teacherId = teacherUid;
+      task.studentId = String(studentId);
+    }
+
+    queueRef.child(taskKey).transaction((current) => current || task)
+      .catch((error) => {
+        console.error('[InAppFcm:' + taskKey + '] queue task creation failed:', error);
+      });
+  });
+}
+
+db.ref('users').on('child_added', (userSnapshot) => {
+  const teacherUid = String(userSnapshot.key || '').trim();
+  if (!teacherUid) return;
+
+  attachInAppFcmDispatch(
+    db.ref('users/' + teacherUid + '/notifications'),
+    teacherUid,
+  );
+
+  const attendanceRef = db.ref('users/' + teacherUid + '/attendance_ratings');
+  for (const eventName of ['child_added', 'child_changed']) {
+    attendanceRef.on(eventName, async (ratingSnapshot) => {
+      const rating = ratingSnapshot.val();
+      const studentId = String(rating?.studentId ?? '').trim();
+      if (!rating || !/^\\d+$/.test(studentId)) return;
+      try {
+        await db.ref('users/' + teacherUid + '/students/' + studentId + '/attendance_ratings/' + ratingSnapshot.key)
+          .set(rating);
+      } catch (error) {
+        console.error('[StudentAttendanceMirror:' + teacherUid + ':' + studentId + '] failed:', error);
+      }
+    });
+  }
+
+  db.ref('users/' + teacherUid + '/students').on('child_added', (studentSnapshot) => {
+    const studentId = String(studentSnapshot.key || '').trim();
+    if (!studentId) return;
+    attachInAppFcmDispatch(
+      db.ref('users/' + teacherUid + '/students/' + studentId + '/notifications'),
+      teacherUid,
+      studentId,
+    );
+  });
+});
+
 queueRef
   .orderByChild('status')
   .equalTo('pending')
@@ -671,21 +838,29 @@ function currentPaidPlanExpiryDay(now = new Date()) {
   return `${values.year}${values.month}${values.day}`;
 }
 
-function latestSuccessfulPlanPaymentAt(userNode) {
+function latestSuccessfulPlanEndAt(userNode) {
   const requests = userNode?.plan_requests || userNode?.planRequests || {};
-  const paymentTimes = Object.values(requests)
+  const endTimes = Object.values(requests)
     .filter((request) => {
       const status = String(request?.status || '').trim().toLowerCase();
       const source = String(request?.source || '').trim().toLowerCase();
       return source === 'google_play' && status === 'success';
     })
-    .map((request) => Number(request?.paidAt || request?.timestamp || 0))
+    .map((request) => {
+      const expiryAt = Number(request?.expiresAt || 0);
+      const paidAt = Number(request?.paidAt || request?.timestamp || 0);
+      return expiryAt > 0 ? expiryAt : (paidAt > 0 ? paidAt + PAID_PLAN_DAYS * MILLIS_PER_DAY : 0);
+    })
     .filter((timestamp) => Number.isFinite(timestamp) && timestamp > 0);
 
-  const profilePaidAt = String(userNode?.profile?.paidPlanSource || '').toLowerCase() === 'google_play'
-    ? Number(userNode?.profile?.paidPlanStartedAt || 0)
+  const profile = userNode?.profile || {};
+  const profileExpiry = String(profile.paidPlanSource || '').toLowerCase() === 'google_play'
+    ? Number(profile.paidPlanExpiredAt || 0)
     : 0;
-  return Math.max(profilePaidAt, ...paymentTimes);
+  const profilePaidAt = String(profile.paidPlanSource || '').toLowerCase() === 'google_play'
+    ? Number(profile.paidPlanStartedAt || 0) + PAID_PLAN_DAYS * MILLIS_PER_DAY
+    : 0;
+  return Math.max(profileExpiry, profilePaidAt, ...endTimes);
 }
 
 async function claimPaidPlanExpiryRun(dayKey) {
@@ -705,13 +880,13 @@ async function downgradePaidPlanIfExpired(uid, userNode, now) {
   const profile = userNode?.profile;
   if (!profile || String(profile.planStatus || '').toLowerCase() !== 'active') return false;
 
-  const paidAt = latestSuccessfulPlanPaymentAt(userNode);
-  if (paidAt <= 0) {
-    console.warn(`[PaidPlanExpiry] Skipping ${uid}: no successful subscription timestamp found.`);
+  const subscriptionEndsAt = latestSuccessfulPlanEndAt(userNode);
+  if (subscriptionEndsAt <= 0) {
+    console.warn(`[PaidPlanExpiry] Skipping ${uid}: no successful subscription expiry timestamp found.`);
     return false;
   }
 
-  const graceEndsAt = paidAt + (PAID_PLAN_DAYS + PAID_PLAN_GRACE_DAYS) * MILLIS_PER_DAY;
+  const graceEndsAt = subscriptionEndsAt + PAID_PLAN_GRACE_DAYS * MILLIS_PER_DAY;
   if (now < graceEndsAt) return false;
 
   const profileRef = db.ref(`users/${uid}/profile`);
@@ -791,14 +966,423 @@ setInterval(() => {
 
 console.log('Paid subscription expiry sweep checks for 30 days plus 7 days grace daily.');
 
+const firebaseAuth = getAuth();
+const requestBuckets = new Map();
+const PLAY_PACKAGE_NAME = process.env.PLAY_PACKAGE_NAME || 'com.isubha.tuitionmint';
+
+function sendJson(res, statusCode, value) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS, GET',
+  });
+  res.end(JSON.stringify(value));
+}
+
+function readJsonBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        reject(Object.assign(new Error('Request body is too large.'), { statusCode: 413 }));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON request body.'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function allowRateLimit(key, limit = 8, windowMs = 60_000) {
+  const now = Date.now();
+  const recent = (requestBuckets.get(key) || []).filter((at) => now - at < windowMs);
+  if (recent.length >= limit) {
+    requestBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  requestBuckets.set(key, recent);
+  return true;
+}
+
+async function requireFirebaseUser(req) {
+  const match = String(req.headers.authorization || '').match(/^Bearer (.+)$/i);
+  if (!match) throw Object.assign(new Error('Sign-in required.'), { statusCode: 401 });
+  try {
+    return await firebaseAuth.verifyIdToken(match[1], true);
+  } catch {
+    throw Object.assign(new Error('Firebase session is invalid or expired.'), { statusCode: 401 });
+  }
+}
+
+async function requireTeacher(decoded) {
+  if (!decoded || decoded.role === 'student') {
+    throw Object.assign(new Error('Teacher account required.'), { statusCode: 403 });
+  }
+  const uid = String(decoded.uid || '');
+  if (!uid) throw Object.assign(new Error('Teacher account required.'), { statusCode: 403 });
+  const roleSnapshot = await db.ref('users/' + uid + '/role').once('value');
+  if (String(roleSnapshot.val() || '').toLowerCase() !== 'teacher') {
+    throw Object.assign(new Error('Teacher account required.'), { statusCode: 403 });
+  }
+  return uid;
+}
+
+function studentAuthUid(teacherUid, studentId) {
+  return 'student-' + teacherUid + '-' + studentId;
+}
+
+async function apiStudentLogin(body, req) {
+  const ip = String(req.socket.remoteAddress || 'unknown');
+  if (!allowRateLimit('student-login:' + ip)) {
+    throw Object.assign(new Error('Too many login attempts. Try again in one minute.'), { statusCode: 429 });
+  }
+  const code = String(body.teacherCode || '').trim().toUpperCase();
+  const username = String(body.username || '').trim().toUpperCase();
+  const password = String(body.password || '').trim();
+  if (!/^T\d{4}$/.test(code) || !/^S\d{4}$/.test(username) || password.length < 4 || password.length > 10) {
+    throw Object.assign(new Error('Invalid student credentials.'), { statusCode: 400 });
+  }
+
+  const codeSnap = await db.ref('tuition_codes/' + code).once('value');
+  const teacherUid = String(codeSnap.val() || '').trim();
+  if (!teacherUid) throw Object.assign(new Error('Invalid tuition code or student credentials.'), { statusCode: 401 });
+
+  const studentsSnap = await db.ref('users/' + teacherUid + '/students').once('value');
+  let found = null;
+  studentsSnap.forEach((child) => {
+    const student = child.val() || {};
+    if (String(student.username || '').trim().toUpperCase() === username &&
+        String(student.password || '').trim() === password) {
+      found = { id: String(child.key) };
+      return true;
+    }
+    return false;
+  });
+  if (!found) throw Object.assign(new Error('Invalid tuition code or student credentials.'), { statusCode: 401 });
+
+  const uid = studentAuthUid(teacherUid, found.id);
+  await db.ref('users/' + teacherUid + '/students/' + found.id + '/authUid').set(uid);
+  const customToken = await firebaseAuth.createCustomToken(uid, {
+    role: 'student',
+    teacherUid,
+    studentId: found.id,
+  });
+  return { customToken, teacherUid, studentId: Number(found.id) };
+}
+
+async function apiRegisterTuitionCode(decoded, body) {
+  const uid = await requireTeacher(decoded);
+  const code = String(body.code || '').trim().toUpperCase();
+  if (!/^T\d{4}$/.test(code)) throw Object.assign(new Error('Invalid tuition code.'), { statusCode: 400 });
+  const profile = await db.ref('users/' + uid + '/profile').once('value');
+  if (!profile.exists()) throw Object.assign(new Error('Create the teacher profile before registering its code.'), { statusCode: 409 });
+  let assignedCode = code;
+  let assigned = false;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    if (attempt > 0) assignedCode = 'T' + String(Math.floor(1000 + Math.random() * 9000));
+    const ref = db.ref('tuition_codes/' + assignedCode);
+    const result = await ref.transaction((current) => current == null || current === uid ? uid : undefined);
+    if (result.committed) {
+      assigned = true;
+      break;
+    }
+  }
+  if (!assigned) throw Object.assign(new Error('Could not allocate a unique tuition code. Try again.'), { statusCode: 503 });
+  await db.ref('users/' + uid + '/profile/tuitionCode').set(assignedCode);
+  return { code: assignedCode };
+}
+
+async function apiRecordFeePayment(decoded, body) {
+  const uid = await requireTeacher(decoded);
+  const studentId = String(body.studentId || '').trim();
+  const amount = Number(body.amount);
+  const paymentDate = Number(body.paymentDate) || Date.now();
+  const monthYear = String(body.monthYear || '').trim();
+  if (!/^\d+$/.test(studentId) || !Number.isFinite(amount) || amount <= 0 || !monthYear) {
+    throw Object.assign(new Error('Invalid fee payment details.'), { statusCode: 400 });
+  }
+  const studentSnap = await db.ref('users/' + uid + '/students/' + studentId).once('value');
+  if (!studentSnap.exists()) throw Object.assign(new Error('Student does not belong to this teacher.'), { statusCode: 404 });
+  const student = studentSnap.val() || {};
+  if (amount < Number(student.feesAmount || 0)) {
+    throw Object.assign(new Error('Payment must cover at least one full monthly fee.'), { statusCode: 400 });
+  }
+  const ref = db.ref('users/' + uid + '/payments').push();
+  const payment = { studentId: Number(studentId), amount, paymentDate, monthYear, status: 'success', source: 'teacher_recorded' };
+  const updates = {};
+  updates['users/' + uid + '/payments/' + ref.key] = payment;
+  updates['users/' + uid + '/students/' + studentId + '/payments/' + ref.key] = payment;
+  await db.ref().update(updates);
+  return { paymentId: ref.key, payment };
+}
+
+async function apiRecordAnsweredQuestions(decoded, body) {
+  if (decoded.role !== 'student') throw Object.assign(new Error('Student session required.'), { statusCode: 403 });
+  const teacherUid = String(decoded.teacherUid || '');
+  const studentId = String(decoded.studentId || '');
+  const subjectId = String(body.subjectId || '').trim();
+  const questionIds = Array.isArray(body.questionIds)
+    ? [...new Set(body.questionIds.map((id) => String(id || '').trim()).filter(Boolean))]
+    : [];
+  if (!teacherUid || !/^\d+$/.test(studentId) || String(body.studentId) !== studentId ||
+      !/^\d+$/.test(subjectId) || questionIds.length > 100 ||
+      decoded.uid !== studentAuthUid(teacherUid, studentId)) {
+    throw Object.assign(new Error('Invalid student answer history request.'), { statusCode: 400 });
+  }
+  const studentSnap = await db.ref('users/' + teacherUid + '/students/' + studentId).once('value');
+  if (!studentSnap.exists()) throw Object.assign(new Error('Student account no longer exists.'), { statusCode: 404 });
+  const answeredAt = Number(body.answeredAt) || Date.now();
+  const updates = {};
+  for (const id of questionIds) updates[encodeRtdbKey(id)] = answeredAt;
+  await db.ref('users/' + teacherUid + '/students/' + studentId + '/answered_questions/' + subjectId).update(updates);
+  return { saved: questionIds.length };
+}
+
+async function apiSaveStudentTestResult(decoded, body) {
+  if (decoded.role !== 'student') throw Object.assign(new Error('Student session required.'), { statusCode: 403 });
+  const teacherUid = String(decoded.teacherUid || '');
+  const studentId = String(decoded.studentId || '');
+  if (!teacherUid || !studentId || String(body.studentId) !== studentId ||
+      decoded.uid !== studentAuthUid(teacherUid, studentId)) {
+    throw Object.assign(new Error('Student session does not match this result.'), { statusCode: 403 });
+  }
+  const totalQuestions = Number(body.totalQuestions);
+  const score = Number(body.score);
+  const classId = Number(body.classId);
+  const subjectId = Number(body.subjectId);
+  if (!Number.isInteger(totalQuestions) || totalQuestions <= 0 || !Number.isInteger(score) ||
+      score < 0 || score > totalQuestions || !Number.isFinite(classId) || !Number.isFinite(subjectId)) {
+    throw Object.assign(new Error('Invalid test result.'), { statusCode: 400 });
+  }
+  const studentSnap = await db.ref('users/' + teacherUid + '/students/' + studentId).once('value');
+  if (!studentSnap.exists()) throw Object.assign(new Error('Student account no longer exists.'), { statusCode: 404 });
+  const student = studentSnap.val() || {};
+  const ref = db.ref('users/' + teacherUid + '/mock_test_results').push();
+  const result = {
+    id: ref.key,
+    studentId: Number(studentId),
+    studentName: String(student.studentName || body.studentName || ''),
+    classId,
+    subjectId,
+    subjectName: String(body.subjectName || ''),
+    score,
+    totalQuestions,
+    timeTaken: String(body.timeTaken || ''),
+    timestamp: Number(body.timestamp) || Date.now(),
+  };
+  const updates = {};
+  updates['users/' + teacherUid + '/mock_test_results/' + ref.key] = result;
+  updates['users/' + teacherUid + '/students/' + studentId + '/mock_test_results/' + ref.key] = result;
+  await db.ref().update(updates);
+  return { saved: true, resultId: ref.key };
+}
+
+async function apiRegisterStudentToken(decoded, body) {
+  if (decoded.role !== 'student') throw Object.assign(new Error('Student session required.'), { statusCode: 403 });
+  const teacherUid = String(decoded.teacherUid || '');
+  const studentId = String(decoded.studentId || '');
+  const token = String(body.token || '').trim();
+  if (!teacherUid || !studentId || body.teacherUid !== teacherUid || String(body.studentId) !== studentId ||
+      !isLikelyFcmToken(token) || decoded.uid !== studentAuthUid(teacherUid, studentId)) {
+    throw Object.assign(new Error('Invalid student token registration.'), { statusCode: 400 });
+  }
+  const updates = {};
+  updates['users/' + teacherUid + '/students/' + studentId + '/authUid'] = decoded.uid;
+  updates['users/' + teacherUid + '/students/' + studentId + '/fcmToken'] = token;
+  updates['fcm_tokens/students/' + teacherUid + '/' + studentId] = token;
+  await db.ref().update(updates);
+  return { registered: true };
+}
+
+function planMeta(productId) {
+  const plans = {
+    plan_starter: ['Starter Plan', 1],
+    plan_pro: ['Pro Plan', 2],
+    plan_advance: ['Advance Plan', 3],
+    plan_advance_pro: ['Advance Pro Plan', 4],
+    plan_premium: ['Premium Plan', 5],
+    plan_premium_pro: ['Premium Pro Plan', 6],
+    plan_maximum: ['Maximum Plan', 7],
+  };
+  return plans[productId] || null;
+}
+
+async function apiRecordPlayPurchaseFailure(decoded, body) {
+  const uid = await requireTeacher(decoded);
+  const productId = String(body.productId || '').trim();
+  const meta = planMeta(productId);
+  if (!meta) throw Object.assign(new Error('Unknown Play product.'), { statusCode: 400 });
+  const planName = String(body.planName || meta[0]).slice(0, 100);
+  const detail = String(body.detail || 'Purchase could not be completed.').slice(0, 300);
+  const requestKey = 'failed_' + Date.now() + '_' + require('crypto').randomBytes(4).toString('hex');
+  const timestamp = Date.now();
+  const updates = {};
+  updates['users/' + uid + '/plan_requests/' + requestKey] = {
+    status: 'failed',
+    source: 'google_play',
+    productId,
+    planName,
+    timestamp,
+    error: detail,
+  };
+  updates['users/' + uid + '/notifications/' + requestKey] = {
+    title: 'Subscription Purchase Failed',
+    body: 'Your purchase of ' + planName + ' could not be completed.',
+    timestamp,
+    status: 'unread',
+    source: 'subscription_purchase',
+    sendFcm: true,
+  };
+  await db.ref().update(updates);
+  return { recorded: true };
+}
+
+async function apiVerifyPlayPurchase(decoded, body) {
+  const uid = await requireTeacher(decoded);
+  const productId = String(body.productId || '');
+  const purchaseToken = String(body.purchaseToken || '');
+  if (!planMeta(productId) || purchaseToken.length < 20) {
+    throw Object.assign(new Error('Invalid Play purchase details.'), { statusCode: 400 });
+  }
+  const purchaseKey = require('crypto').createHash('sha256').update(purchaseToken).digest('hex');
+  const timestamp = Date.now();
+  try {
+    if (!googlePlayServiceAccount || !googlePlayServiceAccount.client_email || !googlePlayServiceAccount.private_key) {
+      throw new Error('Google Play Developer API service account is not configured on the backend.');
+    }
+    const authClient = new google.auth.JWT({
+      email: googlePlayServiceAccount.client_email,
+      key: googlePlayServiceAccount.private_key,
+      scopes: ['https://www.googleapis.com/auth/androidpublisher'],
+    });
+    const publisher = google.androidpublisher({ version: 'v3', auth: authClient });
+    const response = await publisher.purchases.subscriptionsv2.get({
+      packageName: PLAY_PACKAGE_NAME,
+      token: purchaseToken,
+    });
+    const purchase = response.data;
+    const expectedAccountId = require('crypto').createHash('sha256').update(uid).digest('hex');
+    const linkedAccountId = String(purchase.externalAccountIdentifiers?.obfuscatedExternalAccountId || '');
+    if (linkedAccountId !== expectedAccountId) {
+      throw Object.assign(new Error('This Play purchase is not linked to the signed-in teacher account.'), { statusCode: 403 });
+    }
+    const lineItem = (purchase.lineItems || []).find((entry) => entry.productId === productId);
+    const expiryAt = lineItem && lineItem.expiryTime ? Date.parse(lineItem.expiryTime) : 0;
+    const state = String(purchase.subscriptionState || '');
+    if (!lineItem || !Number.isFinite(expiryAt) || expiryAt <= timestamp ||
+        !['SUBSCRIPTION_STATE_ACTIVE', 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD', 'SUBSCRIPTION_STATE_CANCELED'].includes(state)) {
+      throw Object.assign(new Error('Google Play reports this subscription as inactive or expired.'), { statusCode: 402 });
+    }
+
+    const meta = planMeta(productId);
+    const basePlanId = String((lineItem.offerDetails || {}).basePlanId || '').toLowerCase();
+    const planName = /annual|year/.test(basePlanId) ? meta[0] + ' (Annual 10% OFF)' : meta[0];
+    const planRecord = {
+      status: 'success',
+      source: 'google_play',
+      productId,
+      planName,
+      planCode: meta[1],
+      paidAt: timestamp,
+      expiresAt: expiryAt,
+      orderId: String(purchase.latestOrderId || ''),
+      purchaseTokenHash: purchaseKey,
+    };
+    const updates = {};
+    updates['users/' + uid + '/plan_requests/' + purchaseKey] = planRecord;
+    updates['users/' + uid + '/profile/planStatus'] = 'Active';
+    updates['users/' + uid + '/profile/planCode'] = meta[1];
+    updates['users/' + uid + '/profile/planName'] = planName;
+    updates['users/' + uid + '/profile/paidPlanStartedAt'] = timestamp;
+    updates['users/' + uid + '/profile/paidPlanSource'] = 'google_play';
+    updates['users/' + uid + '/profile/paidPlanExpiredAt'] = expiryAt;
+    updates['users/' + uid + '/profile/planGraceEndsAt'] = expiryAt + 7 * MILLIS_PER_DAY;
+    updates['users/' + uid + '/notifications/play_' + purchaseKey] = {
+      title: 'Subscription Purchase Successful 🎉',
+      body: 'Your purchase of ' + planName + ' was successful.',
+      timestamp,
+      status: 'unread',
+      source: 'subscription_purchase',
+      sendFcm: true,
+    };
+    await db.ref().update(updates);
+    return { verified: true, planName, planCode: meta[1], expiresAt: expiryAt };
+  } catch (error) {
+    const failureKey = 'failed_' + purchaseKey;
+    const detail = String(error.message || error).slice(0, 300);
+    const failedUpdates = {};
+    failedUpdates['users/' + uid + '/plan_requests/' + failureKey] = {
+      status: 'failed',
+      source: 'google_play',
+      productId,
+      timestamp,
+      purchaseTokenHash: purchaseKey,
+      error: detail,
+    };
+    failedUpdates['users/' + uid + '/notifications/' + failureKey] = {
+      title: 'Subscription Purchase Failed',
+      body: 'Your purchase could not be verified with Google Play. Please try again or contact support.',
+      timestamp,
+      status: 'unread',
+      source: 'subscription_purchase',
+      sendFcm: true,
+    };
+    await db.ref().update(failedUpdates).catch((writeError) => {
+      console.error('[PlayVerificationFailure:' + uid + '] could not log failure:', writeError);
+    });
+    if (error.statusCode) throw error;
+    throw Object.assign(new Error('Google Play purchase verification failed.'), { statusCode: 402 });
+  }
+}
+
+async function routeApi(req, res) {
+  if (req.method === 'OPTIONS') return sendJson(res, 204, {});
+  if (req.method === 'GET' && req.url === '/') return sendJson(res, 200, { status: 'ok' });
+  if (req.method !== 'POST') return sendJson(res, 404, { error: 'Not found.' });
+
+  try {
+    const body = await readJsonBody(req);
+    let result;
+    if (req.url === '/api/student/login') {
+      result = await apiStudentLogin(body, req);
+    } else if (req.url === '/api/teacher/tuition-code') {
+      result = await apiRegisterTuitionCode(await requireFirebaseUser(req), body);
+    } else if (req.url === '/api/teacher/payments') {
+      result = await apiRecordFeePayment(await requireFirebaseUser(req), body);
+    } else if (req.url === '/api/student/fcm-token') {
+      result = await apiRegisterStudentToken(await requireFirebaseUser(req), body);
+    } else if (req.url === '/api/student/test-result') {
+      result = await apiSaveStudentTestResult(await requireFirebaseUser(req), body);
+    } else if (req.url === '/api/student/answered-questions') {
+      result = await apiRecordAnsweredQuestions(await requireFirebaseUser(req), body);
+    } else if (req.url === '/api/billing/verify') {
+      result = await apiVerifyPlayPurchase(await requireFirebaseUser(req), body);
+    } else if (req.url === '/api/billing/failure') {
+      result = await apiRecordPlayPurchaseFailure(await requireFirebaseUser(req), body);
+    } else {
+      return sendJson(res, 404, { error: 'Not found.' });
+    }
+    return sendJson(res, 200, result);
+  } catch (error) {
+    console.error('[API]', req.url, error);
+    return sendJson(res, error.statusCode || 500, { error: error.message || 'Request failed.' });
+  }
+}
+
 const port = process.env.PORT;
 if (port) {
-  http
-    .createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok' }));
-    })
-    .listen(port, () => {
-      console.log(`Health server listening on port ${port}`);
-    });
+  http.createServer(routeApi).listen(port, () => {
+    console.log('Trusted Tuition API and FCM worker listening on port ' + port);
+  });
 }
+
