@@ -6,7 +6,7 @@ const { getAuth } = require('firebase-admin/auth');
 
 const NOTIFICATION_IMAGE_URL =
  'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/n.webp';
- 
+
 const databaseURL = process.env.FIREBASE_DATABASE_URL;
 if (!databaseURL) {
   throw new Error('Missing FIREBASE_DATABASE_URL environment variable.');
@@ -655,6 +655,141 @@ setInterval(() => {
 
 console.log('FCM queue worker listening on /fcm_queue (status == pending)...');
 console.log('Free/Expired plan reminders scheduled daily at 10:00 and 18:00 Asia/Kolkata.');
+
+const PAID_PLAN_DAYS = 30;
+const PAID_PLAN_GRACE_DAYS = 7;
+const MILLIS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function currentPaidPlanExpiryDay(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.year}${values.month}${values.day}`;
+}
+
+function latestSuccessfulPlanPaymentAt(userNode) {
+  const requests = userNode?.plan_requests || userNode?.planRequests || {};
+  const paymentTimes = Object.values(requests)
+    .filter((request) => {
+      const status = String(request?.status || '').trim().toLowerCase();
+      const source = String(request?.source || '').trim().toLowerCase();
+      return source === 'google_play' && status === 'success';
+    })
+    .map((request) => Number(request?.paidAt || request?.timestamp || 0))
+    .filter((timestamp) => Number.isFinite(timestamp) && timestamp > 0);
+
+  const profilePaidAt = String(userNode?.profile?.paidPlanSource || '').toLowerCase() === 'google_play'
+    ? Number(userNode?.profile?.paidPlanStartedAt || 0)
+    : 0;
+  return Math.max(profilePaidAt, ...paymentTimes);
+}
+
+async function claimPaidPlanExpiryRun(dayKey) {
+  const runRef = db.ref(`system_jobs/paid_plan_expiry/${dayKey}`);
+  const now = Date.now();
+  const result = await runRef.transaction((current) => {
+    if (current?.status === 'complete') return;
+    if (current?.status === 'processing' && now - Number(current.startedAt || 0) < 30 * 60 * 1000) {
+      return;
+    }
+    return { status: 'processing', startedAt: now };
+  });
+  return result.committed;
+}
+
+async function downgradePaidPlanIfExpired(uid, userNode, now) {
+  const profile = userNode?.profile;
+  if (!profile || String(profile.planStatus || '').toLowerCase() !== 'active') return false;
+
+  const paidAt = latestSuccessfulPlanPaymentAt(userNode);
+  if (paidAt <= 0) {
+    console.warn(`[PaidPlanExpiry] Skipping ${uid}: no successful subscription timestamp found.`);
+    return false;
+  }
+
+  const graceEndsAt = paidAt + (PAID_PLAN_DAYS + PAID_PLAN_GRACE_DAYS) * MILLIS_PER_DAY;
+  if (now < graceEndsAt) return false;
+
+  const profileRef = db.ref(`users/${uid}/profile`);
+  const result = await profileRef.transaction((current) => {
+    if (!current || String(current.planStatus || '').toLowerCase() !== 'active') return;
+    if (Number(current.paidPlanStartedAt || 0) > paidAt) return;
+
+    return {
+      ...current,
+      planStatus: 'Free',
+      planCode: 0,
+      planName: 'Free Plan',
+      paidPlanExpiredAt: now,
+      planGraceEndsAt: graceEndsAt,
+      expiredPaidPlanName: String(current.planName || profile.planName || 'Paid Plan'),
+    };
+  });
+
+  if (result.committed) {
+    console.log(`[PaidPlanExpiry] Downgraded ${uid} to Free Plan after the 7-day grace period.`);
+    return true;
+  }
+  return false;
+}
+
+async function runPaidPlanExpirySweep(dayKey) {
+  if (!(await claimPaidPlanExpiryRun(dayKey))) return;
+
+  const now = Date.now();
+  const runRef = db.ref(`system_jobs/paid_plan_expiry/${dayKey}`);
+  try {
+    const usersSnapshot = await db.ref('users').once('value');
+    const users = Object.entries(usersSnapshot.val() || {}).filter(([, node]) =>
+      node && typeof node === 'object' && node.profile && typeof node.profile === 'object',
+    );
+
+    const results = [];
+    for (let offset = 0; offset < users.length; offset += 25) {
+      const batch = users.slice(offset, offset + 25);
+      results.push(
+        ...await Promise.allSettled(
+          batch.map(([uid, node]) => downgradePaidPlanIfExpired(uid, node, now)),
+        ),
+      );
+    }
+
+    const failedCount = results.filter((result) => result.status === 'rejected').length;
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.error(`[PaidPlanExpiry:${dayKey}] User check failed:`, result.reason);
+      }
+    }
+    await runRef.update({
+      status: failedCount === 0 ? 'complete' : 'failed',
+      completedAt: Date.now(),
+      checkedUsers: users.length,
+      downgradedUsers: results.filter((result) => result.status === 'fulfilled' && result.value).length,
+      failedCount,
+    });
+    console.log(`[PaidPlanExpiry:${dayKey}] complete (failed=${failedCount})`);
+  } catch (error) {
+    console.error(`[PaidPlanExpiry:${dayKey}] sweep failed:`, error);
+    await runRef.update({
+      status: 'failed',
+      completedAt: Date.now(),
+      error: String(error?.message || error),
+    });
+  }
+}
+
+setInterval(() => {
+  const dayKey = currentPaidPlanExpiryDay();
+  runPaidPlanExpirySweep(dayKey).catch((error) => {
+    console.error(`[PaidPlanExpiry:${dayKey}] unhandled sweep error:`, error);
+  });
+}, 15_000);
+
+console.log('Paid subscription expiry sweep checks for 30 days plus 7 days grace daily.');
 
 const port = process.env.PORT;
 if (port) {
