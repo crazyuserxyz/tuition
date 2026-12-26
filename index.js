@@ -6,7 +6,6 @@ const { getAuth } = require('firebase-admin/auth');
 
 const NOTIFICATION_IMAGE_URL =
 'https://raw.githubusercontent.com/crazyuserxyz/tuition/refs/heads/main/a.webp';
-
 const databaseURL = process.env.FIREBASE_DATABASE_URL;
 if (!databaseURL) {
   throw new Error('Missing FIREBASE_DATABASE_URL environment variable.');
@@ -593,6 +592,20 @@ function attachInAppFcmDispatch(notificationRef, teacherUid, studentId = null) {
   });
 }
 
+const classTopperRefreshTimers = new Map();
+
+function scheduleClassTopperRefresh(teacherUid, classId) {
+  const key = teacherUid + ':' + classId;
+  const existing = classTopperRefreshTimers.get(key);
+  if (existing) clearTimeout(existing);
+  classTopperRefreshTimers.set(key, setTimeout(() => {
+    classTopperRefreshTimers.delete(key);
+    recomputeClassTopperSummary(teacherUid, classId).catch((error) => {
+      console.error('[ClassTopper:' + key + '] summary refresh failed:', error);
+    });
+  }, 300));
+}
+
 db.ref('users').on('child_added', (userSnapshot) => {
   const teacherUid = String(userSnapshot.key || '').trim();
   if (!teacherUid) return;
@@ -601,6 +614,16 @@ db.ref('users').on('child_added', (userSnapshot) => {
     db.ref('users/' + teacherUid + '/notifications'),
     teacherUid,
   );
+
+  const mockResultsRef = db.ref('users/' + teacherUid + '/mock_test_results');
+  for (const eventName of ['child_added', 'child_changed', 'child_removed']) {
+    mockResultsRef.on(eventName, (resultSnapshot) => {
+      const classId = Number(resultSnapshot.val()?.classId);
+      if (Number.isFinite(classId) && classId > 0) {
+        scheduleClassTopperRefresh(teacherUid, classId);
+      }
+    });
+  }
 
   const attendanceRef = db.ref('users/' + teacherUid + '/attendance_ratings');
   for (const eventName of ['child_added', 'child_changed']) {
@@ -1075,7 +1098,8 @@ async function apiStudentLogin(body, req) {
   const customToken = await firebaseAuth.createCustomToken(uid, {
     role: 'student',
     teacherUid,
-    studentId: found.id,
+    studentId: Number(found.id),
+    studentKey: found.id,
   });
   return { customToken, teacherUid, studentId: Number(found.id) };
 }
@@ -1148,6 +1172,53 @@ async function apiRecordAnsweredQuestions(decoded, body) {
   return { saved: questionIds.length };
 }
 
+async function recomputeClassTopperSummary(teacherUid, classId) {
+  const resultsSnapshot = await db.ref('users/' + teacherUid + '/mock_test_results').once('value');
+  const results = [];
+  resultsSnapshot.forEach((child) => {
+    const result = child.val();
+    if (result && Number(result.classId) === Number(classId) && Number(result.totalQuestions) > 0) {
+      results.push(result);
+    }
+  });
+  const summaryRef = db.ref('users/' + teacherUid + '/public_class_toppers/' + classId);
+  if (results.length === 0) {
+    await summaryRef.remove();
+    return null;
+  }
+
+  const percentagesByStudent = new Map();
+  for (const result of results) {
+    const studentId = String(result.studentId);
+    const percent = (Number(result.score) / Number(result.totalQuestions)) * 100;
+    const current = percentagesByStudent.get(studentId) || [];
+    current.push(percent);
+    percentagesByStudent.set(studentId, current);
+  }
+  let topperId = null;
+  let topperAverage = -1;
+  for (const [studentId, percentages] of percentagesByStudent.entries()) {
+    const average = percentages.reduce((sum, value) => sum + value, 0) / percentages.length;
+    if (average > topperAverage) {
+      topperId = studentId;
+      topperAverage = average;
+    }
+  }
+  const topperResults = results
+    .filter((result) => String(result.studentId) === topperId)
+    .sort((left, right) =>
+      (Number(right.score) / Number(right.totalQuestions)) -
+      (Number(left.score) / Number(left.totalQuestions)),
+    );
+  const topper = topperResults[0] || null;
+  if (!topper) {
+    await summaryRef.remove();
+    return null;
+  }
+  await summaryRef.set(topper);
+  return topper;
+}
+
 async function apiSaveStudentTestResult(decoded, body) {
   if (decoded.role !== 'student') throw Object.assign(new Error('Student session required.'), { statusCode: 403 });
   const teacherUid = String(decoded.teacherUid || '');
@@ -1184,6 +1255,7 @@ async function apiSaveStudentTestResult(decoded, body) {
   updates['users/' + teacherUid + '/mock_test_results/' + ref.key] = result;
   updates['users/' + teacherUid + '/students/' + studentId + '/mock_test_results/' + ref.key] = result;
   await db.ref().update(updates);
+  await recomputeClassTopperSummary(teacherUid, classId);
   return { saved: true, resultId: ref.key };
 }
 
