@@ -120,6 +120,27 @@ async function resolveTokensFromDb(item) {
     for (const token of found) recordSource(token, path);
   };
 
+  const recipientRole = String(item.targetRole || item.recipientType || item.role || '').trim().toLowerCase();
+  if (recipientRole === 'student' || recipientRole === 'students') {
+    const teacherUid = String(item.teacherId || item.teacherUid || '').trim();
+    const studentIds = new Set();
+    addIds(studentIds, item.studentIds);
+    if (item.studentId != null && String(item.studentId).trim()) {
+      studentIds.add(String(item.studentId).trim());
+    }
+    if (teacherUid) {
+      for (const studentId of studentIds) {
+        await Promise.all([
+          collectAtPath(`fcm_tokens/students/${teacherUid}/${studentId}`),
+          collectAtPath(`users/${teacherUid}/students/${studentId}/fcmToken`),
+        ]);
+      }
+    } else {
+      console.warn('Student-targeted FCM queue item is missing its teacher UID.');
+    }
+    return { tokens: Array.from(tokens), tokenSources };
+  }
+
   const type = normalizeTargetType(item);
   const teacherIds = new Set();
   const studentIds = new Set();
@@ -371,7 +392,10 @@ async function processQueueItem(snapshot) {
     // Persist this batch's in-app entries only when its scheduled hour arrives.
     await writeAdminBroadcastNotifications(item);
 
-    const directTokens = extractDirectTokens(item);
+    const isStudentOnlyTarget = ['student', 'students'].includes(
+      String(item.targetRole || item.recipientType || item.role || '').trim().toLowerCase(),
+    );
+    const directTokens = isStudentOnlyTarget ? [] : extractDirectTokens(item);
     const { tokens: dbTokens, tokenSources } = await resolveTokensFromDb(item);
     const tokens = Array.from(new Set([...directTokens, ...dbTokens]));
 
